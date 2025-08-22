@@ -1,0 +1,981 @@
+<?php
+/*
+Plugin Name: Email Validator by AG KOODANGA
+Description: A standalone web app for email validation and web scraping with search, clipboard paste, file upload, progress bar, CSV download, and recent projects.
+Version: 1.0
+Author: AG KOODANGA
+*/
+
+// Set headers for standalone or WordPress use
+if (!defined('ABSPATH')) {
+    header('Content-Type: text/html; charset=UTF-8');
+    session_start();
+} else {
+    add_action('wp_enqueue_scripts', function() {
+        wp_enqueue_style('evak-tailwind', 'https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css');
+        wp_enqueue_script('jquery');
+    });
+}
+
+// Handle AJAX requests
+if (isset($_POST['action'])) {
+    $api_key = isset($_SESSION['evak_rapidapi_key']) ? $_SESSION['evak_rapidapi_key'] : 'b094b8453amsh88cf5e2cb615722p121878jsnc7f8af04d204';
+
+    if ($_POST['action'] === 'evak_validate_emails') {
+        $nonce = $_POST['nonce'] ?? '';
+        if (!wp_verify_nonce($nonce, 'evak_nonce') && defined('ABSPATH')) {
+            wp_send_json_error('Invalid nonce.');
+            exit;
+        }
+        $emails = isset($_POST['emails']) ? array_map('filter_var', (array)$_POST['emails'], array_fill(0, count((array)$_POST['emails']), FILTER_SANITIZE_EMAIL)) : [];
+        if (empty($emails)) {
+            wp_send_json_error('No emails provided.');
+            exit;
+        }
+
+        $results = [];
+        $total = count($emails);
+        $processed = 0;
+
+        foreach ($emails as $email) {
+            $url = "https://validect-email-verification-v1.p.rapidapi.com/v1/verify?email=" . urlencode($email);
+            $response = file_get_contents($url, false, stream_context_create([
+                'http' => [
+                    'header' => "x-rapidapi-host: validect-email-verification-v1.p.rapidapi.com\r\n" .
+                                "x-rapidapi-key: $api_key\r\n"
+                ]
+            ]));
+            if ($response === false) {
+                $results[] = [
+                    'email' => $email,
+                    'is_valid' => false,
+                    'details' => 'API error: Unable to connect',
+                    'company_info' => []
+                ];
+            } else {
+                $body = json_decode($response, true);
+                $is_valid = isset($body['status']) && $body['status'] === 'valid';
+                $company_info = [];
+                $domain = substr(strrchr($email, "@"), 1);
+                $scrape_response = file_get_contents('https://scrapeninja.p.rapidapi.com/scrape', false, stream_context_create([
+                    'http' => [
+                        'method' => 'POST',
+                        'header' => "x-rapidapi-host: scrapeninja.p.rapidapi.com\r\n" .
+                                    "x-rapidapi-key: $api_key\r\n" .
+                                    "Content-Type: application/json\r\n",
+                        'content' => json_encode(['url' => "https://$domain"])
+                    ]
+                ]));
+                if ($scrape_response !== false) {
+                    $scrape_body = json_decode($scrape_response, true);
+                    $company_info = [
+                        'domain' => $domain,
+                        'info' => $scrape_body['data'] ?? 'No data found'
+                    ];
+                }
+                $results[] = [
+                    'email' => $email,
+                    'is_valid' => $is_valid,
+                    'details' => $body,
+                    'company_info' => $company_info
+                ];
+            }
+            $processed++;
+            echo json_encode(['success' => true, 'data' => ['progress' => ($processed / $total) * 100, 'results' => $results]], JSON_PRETTY_PRINT);
+            exit;
+        }
+
+        $projects = isset($_SESSION['evak_projects']) ? $_SESSION['evak_projects'] : [];
+        $project_id = uniqid('evak_');
+        $projects[$project_id] = [
+            'timestamp' => date('Y-m-d H:i:s'),
+            'type' => 'email_validation',
+            'results' => $results
+        ];
+        $_SESSION['evak_projects'] = $projects;
+        echo json_encode(['success' => true, 'data' => ['progress' => 100, 'results' => $results, 'project_id' => $project_id]]);
+        exit;
+    }
+
+    if ($_POST['action'] === 'evak_search_web') {
+        $nonce = $_POST['nonce'] ?? '';
+        if (!wp_verify_nonce($nonce, 'evak_nonce') && defined('ABSPATH')) {
+            wp_send_json_error('Invalid nonce.');
+            exit;
+        }
+        $query = isset($_POST['query']) ? filter_var($_POST['query'], FILTER_SANITIZE_STRING) : '';
+        if (empty($query)) {
+            wp_send_json_error('No search query provided.');
+            exit;
+        }
+
+        $url = "https://real-time-web-search.p.rapidapi.com/ai-mode?prompt=" . urlencode($query) . "&gl=us&hl=en";
+        $response = file_get_contents($url, false, stream_context_create([
+            'http' => [
+                'header' => "x-rapidapi-host: real-time-web-search.p.rapidapi.com\r\n" .
+                            "x-rapidapi-key: $api_key\r\n"
+            ]
+        ]));
+        $results = [];
+        if ($response !== false) {
+            $body = json_decode($response, true);
+            foreach (($body['results'] ?? []) as $item) {
+                $emails = [];
+                $scrape_response = file_get_contents('https://scrapeninja.p.rapidapi.com/scrape', false, stream_context_create([
+                    'http' => [
+                        'method' => 'POST',
+                        'header' => "x-rapidapi-host: scrapeninja.p.rapidapi.com\r\n" .
+                                    "x-rapidapi-key: $api_key\r\n" .
+                                    "Content-Type: application/json\r\n",
+                        'content' => json_encode(['url' => $item['url'] ?? ''])
+                    ]
+                ]));
+                if ($scrape_response !== false) {
+                    $scrape_body = json_decode($scrape_response, true);
+                    $content = $scrape_body['data'] ?? '';
+                    preg_match_all('/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/', $content, $matches);
+                    $emails = array_unique($matches[0] ?? []);
+                }
+                $results[] = [
+                    'title' => $item['title'] ?? 'No title',
+                    'url' => $item['url'] ?? '',
+                    'snippet' => $item['snippet'] ?? 'No description',
+                    'emails' => $emails
+                ];
+            }
+        } else {
+            $results[] = ['error' => 'Search error: Unable to connect'];
+        }
+
+        $projects = isset($_SESSION['evak_projects']) ? $_SESSION['evak_projects'] : [];
+        $project_id = uniqid('evak_');
+        $projects[$project_id] = [
+            'timestamp' => date('Y-m-d H:i:s'),
+            'type' => 'web_search',
+            'results' => $results
+        ];
+        $_SESSION['evak_projects'] = $projects;
+        echo json_encode(['success' => true, 'data' => ['results' => $results, 'project_id' => $project_id]]);
+        exit;
+    }
+
+    if ($_POST['action'] === 'evak_get_projects') {
+        $nonce = $_POST['nonce'] ?? '';
+        if (!wp_verify_nonce($nonce, 'evak_nonce') && defined('ABSPATH')) {
+            wp_send_json_error('Invalid nonce.');
+            exit;
+        }
+        $projects = isset($_SESSION['evak_projects']) ? $_SESSION['evak_projects'] : [];
+        echo json_encode(['success' => true, 'data' => $projects]);
+        exit;
+    }
+
+    if ($_POST['action'] === 'evak_save_api_key') {
+        $nonce = $_POST['nonce'] ?? '';
+        if (!wp_verify_nonce($nonce, 'evak_nonce') && defined('ABSPATH')) {
+            wp_send_json_error('Invalid nonce.');
+            exit;
+        }
+        $key = isset($_POST['api_key']) ? filter_var($_POST['api_key'], FILTER_SANITIZE_STRING) : '';
+        $_SESSION['evak_rapidapi_key'] = $key;
+        echo json_encode(['success' => true]);
+        exit;
+    }
+}
+
+// Shortcode for WordPress or main content for standalone
+if (defined('ABPATH')) {
+    add_shortcode('email_validator_ag_koodanga', function() {
+        ob_start();
+        ?>
+        <!DOCTYPE html>
+        <html lang="en">
+        <head>
+            <meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1.0">
+            <title>Email Validator by AG KOODANGA</title>
+            <link href="https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css" rel="stylesheet">
+            <script src="https://code.jquery.com/jquery-3.6.0.min.js"></script>
+        </head>
+        <body>
+            <div class="container mx-auto p-4">
+                <h1 class="text-3xl font-bold text-center mb-6">Email Validator Project by AG KOODANGA</h1>
+                <div class="bg-white p-6 rounded-lg shadow-lg">
+                    <!-- API Key Input -->
+                    <div class="mb-6">
+                        <label class="block text-lg font-semibold mb-2">RapidAPI Key</label>
+                        <input type="text" id="api-key-input" class="w-full p-2 border rounded" placeholder="Enter your RapidAPI key" value="<?php echo isset($_SESSION['evak_rapidapi_key']) ? esc_attr($_SESSION['evak_rapidapi_key']) : 'b094b8453amsh88cf5e2cb615722p121878jsnc7f8af04d204'; ?>">
+                        <button id="save-api-key-btn" class="mt-2 bg-blue-500 text-white px-4 py-2 rounded hover:bg-blue-600">Save API Key</button>
+                    </div>
+                    <!-- Web Search -->
+                    <div class="mb-6 relative">
+                        <label class="block text-lg font-semibold mb-2">Search for Jobs or Companies</label>
+                        <input type="text" id="search-input" class="w-full p-2 border rounded" placeholder="e.g., 'web scraping job postings for this week' or 'latest Y Combinator companies'" />
+                        <div id="autocomplete-suggestions" class="absolute w-full bg-white border rounded shadow-lg hidden z-10"></div>
+                        <button id="search-btn" class="mt-2 bg-blue-500 text-white px-4 py-2 rounded hover:bg-blue-600">Search</button>
+                    </div>
+                    <!-- Search Results -->
+                    <div id="search-results-container" class="mt-4 hidden">
+                        <h2 class="text-xl font-semibold mb-2">Search Results</h2>
+                        <table id="search-results-table" class="w-full border-collapse">
+                            <thead>
+                                <tr class="bg-gray-100">
+                                    <th class="border p-2">Title</th>
+                                    <th class="border p-2">URL</th>
+                                    <th class="border p-2">Snippet</th>
+                                    <th class="border p-2">Emails</th>
+                                    <th class="border p-2">Action</th>
+                                </tr>
+                            </thead>
+                            <tbody></tbody>
+                        </table>
+                    </div>
+                    <!-- Clipboard Paste -->
+                    <div class="mb-4">
+                        <label class="block text-lg font-semibold mb-2">Paste Emails</label>
+                        <textarea id="email-input" class="w-full p-2 border rounded" rows="5" placeholder="Paste emails (one per line)"></textarea>
+                        <button id="paste-btn" class="mt-2 bg-blue-500 text-white px-4 py-2 rounded hover:bg-blue-600">Paste from Clipboard</button>
+                    </div>
+                    <!-- File Upload -->
+                    <div class="mb-4">
+                        <label class="block text-lg font-semibold mb-2">Upload Email File (CSV/TXT)</label>
+                        <input type="file" id="file-input" accept=".csv,.txt" class="w-full p-2 border rounded">
+                    </div>
+                    <!-- Continue Button -->
+                    <button id="continue-btn" class="bg-green-500 text-white px-4 py-2 rounded hover:bg-green-600">Continue</button>
+                    <!-- Progress Bar -->
+                    <div id="progress-container" class="mt-4 hidden">
+                        <div class="w-full bg-gray-200 rounded">
+                            <div id="progress-bar" class="bg-blue-500 h-4 rounded" style="width: 0%"></div>
+                        </div>
+                        <p id="progress-text" class="text-center mt-2">Processing: 0%</p>
+                    </div>
+                    <!-- Email Validation Results -->
+                    <div id="results-container" class="mt-4 hidden">
+                        <h2 class="text-xl font-semibold mb-2">Validation Results</h2>
+                        <table id="results-table" class="w-full border-collapse">
+                            <thead>
+                                <tr class="bg-gray-100">
+                                    <th class="border p-2">Email</th>
+                                    <th class="border p-2">Valid</th>
+                                    <th class="border p-2">Details</th>
+                                    <th class="border p-2">Company Info</th>
+                                </tr>
+                            </thead>
+                            <tbody></tbody>
+                        </table>
+                        <button id="download-btn" class="mt-4 bg-purple-500 text-white px-4 py-2 rounded hover:bg-purple-600">Download Results (CSV)</button>
+                    </div>
+                    <!-- Recent Projects -->
+                    <div id="projects-container" class="mt-6">
+                        <h2 class="text-xl font-semibold mb-2">Recent Projects</h2>
+                        <ul id="projects-list" class="list-disc pl-5"></ul>
+                    </div>
+                </div>
+            </div>
+            <script>
+                jQuery(document).ready(function($) {
+                    // Autocomplete suggestions
+                    const suggestions = [
+                        'web scraping job postings for this week',
+                        'latest Y Combinator companies',
+                        'data entry job openings',
+                        'programming job postings',
+                        'copywriting job postings',
+                        'teacher job openings'
+                    ];
+
+                    $('#search-input').on('input', function() {
+                        const query = $(this).val().toLowerCase();
+                        const filtered = suggestions.filter(s => s.toLowerCase().includes(query));
+                        const suggestionsDiv = $('#autocomplete-suggestions');
+                        suggestionsDiv.empty().addClass('hidden');
+                        if (filtered.length > 0 && query) {
+                            filtered.forEach(s => {
+                                suggestionsDiv.append(`<div class="p-2 hover:bg-gray-100 cursor-pointer suggestion">${s}</div>`);
+                            });
+                            suggestionsDiv.removeClass('hidden');
+                        }
+                    });
+
+                    $(document).on('click', '.suggestion', function() {
+                        $('#search-input').val($(this).text());
+                        $('#autocomplete-suggestions').addClass('hidden');
+                    });
+
+                    // Save API Key
+                    $('#save-api-key-btn').click(function() {
+                        const apiKey = $('#api-key-input').val().trim();
+                        if (!apiKey) {
+                            alert('Please enter an API key.');
+                            return;
+                        }
+                        $.ajax({
+                            url: '<?php echo defined('ABSPATH') ? admin_url('admin-ajax.php') : $_SERVER['PHP_SELF']; ?>',
+                            method: 'POST',
+                            data: {
+                                action: 'evak_save_api_key',
+                                nonce: '<?php echo wp_create_nonce('evak_nonce'); ?>',
+                                api_key: apiKey
+                            },
+                            success: function(response) {
+                                if (response.success) {
+                                    alert('API key saved successfully.');
+                                } else {
+                                    alert('Error saving API key.');
+                                }
+                            },
+                            error: function() {
+                                alert('An error occurred while saving the API key.');
+                            }
+                        });
+                    });
+
+                    // Search Button
+                    $('#search-btn').click(function() {
+                        const query = $('#search-input').val().trim();
+                        if (!query) {
+                            alert('Please enter a search query.');
+                            return;
+                        }
+
+                        $('#search-results-container').removeClass('hidden');
+                        $('#search-results-table tbody').empty();
+                        $('#progress-container').removeClass('hidden');
+                        $('#progress-text').text('Searching...');
+                        $('#progress-bar').css('width', '10%');
+
+                        $.ajax({
+                            url: '<?php echo defined('ABSPATH') ? admin_url('admin-ajax.php') : $_SERVER['PHP_SELF']; ?>',
+                            method: 'POST',
+                            data: {
+                                action: 'evak_search_web',
+                                nonce: '<?php echo wp_create_nonce('evak_nonce'); ?>',
+                                query: query
+                            },
+                            success: function(response) {
+                                if (response.success) {
+                                    $('#progress-bar').css('width', '100%');
+                                    $('#progress-text').text('Search Complete');
+                                    $.each(response.data.results, function(i, result) {
+                                        const emails = result.emails ? result.emails.join(', ') : 'None';
+                                        const row = `<tr>
+                                            <td class="border p-2">${result.title}</td>
+                                            <td class="border p-2"><a href="${result.url}" target="_blank">${result.url}</a></td>
+                                            <td class="border p-2">${result.snippet}</td>
+                                            <td class="border p-2">${emails}</td>
+                                            <td class="border p-2"><button class="validate-emails-btn bg-blue-500 text-white px-2 py-1 rounded" data-emails="${emails}">Validate Emails</button></td>
+                                        </tr>`;
+                                        $('#search-results-table tbody').append(row);
+                                    });
+                                    loadProjects();
+                                } else {
+                                    alert('Error: ' + response.data);
+                                }
+                            },
+                            error: function() {
+                                alert('An error occurred while searching.');
+                            }
+                        });
+                    });
+
+                    // Paste from Clipboard
+                    $('#paste-btn').click(function() {
+                        navigator.clipboard.readText().then(text => {
+                            $('#email-input').val(text);
+                        }).catch(err => {
+                            alert('Failed to read clipboard: ' + err);
+                        });
+                    });
+
+                    // File Upload Handling
+                    $('#file-input').change(function(e) {
+                        const file = e.target.files[0];
+                        if (file) {
+                            const reader = new FileReader();
+                            reader.onload = function(e) {
+                                $('#email-input').val(e.target.result);
+                            };
+                            reader.readAsText(file);
+                        }
+                    });
+
+                    // Drag and Drop
+                    const fileInput = $('#file-input')[0];
+                    const dropZone = $('#file-input').parent();
+                    dropZone.on('dragover', function(e) {
+                        e.preventDefault();
+                        dropZone.addClass('bg-gray-100');
+                    });
+                    dropZone.on('dragleave', function() {
+                        dropZone.removeClass('bg-gray-100');
+                    });
+                    dropZone.on('drop', function(e) {
+                        e.preventDefault();
+                        dropZone.removeClass('bg-gray-100');
+                        fileInput.files = e.originalEvent.dataTransfer.files;
+                        $(fileInput).trigger('change');
+                    });
+
+                    // Continue Button
+                    $('#continue-btn').click(function() {
+                        const emails = $('#email-input').val().split('\n').map(email => email.trim()).filter(email => email);
+                        if (emails.length === 0) {
+                            alert('Please provide at least one email.');
+                            return;
+                        }
+
+                        $('#progress-container').removeClass('hidden');
+                        $('#results-container').addClass('hidden');
+                        $('#results-table tbody').empty();
+                        processEmails(emails, 0);
+                    });
+
+                    // Validate Emails from Search Results
+                    $(document).on('click', '.validate-emails-btn', function() {
+                        const emails = $(this).data('emails').split(', ').filter(email => email);
+                        if (emails.length === 0) {
+                            alert('No emails to validate.');
+                            return;
+                        }
+                        $('#email-input').val(emails.join('\n'));
+                        $('#continue-btn').trigger('click');
+                    });
+
+                    function processEmails(emails, index) {
+                        if (index >= emails.length) {
+                            $('#progress-text').text('Processing: 100%');
+                            $('#progress-bar').css('width', '100%');
+                            $('#results-container').removeClass('hidden');
+                            return;
+                        }
+
+                        $.ajax({
+                            url: '<?php echo defined('ABSPATH') ? admin_url('admin-ajax.php') : $_SERVER['PHP_SELF']; ?>',
+                            method: 'POST',
+                            data: {
+                                action: 'evak_validate_emails',
+                                nonce: '<?php echo wp_create_nonce('evak_nonce'); ?>',
+                                emails: [emails[index]]
+                            },
+                            success: function(response) {
+                                if (response.success) {
+                                    const result = response.data.results[0];
+                                    const row = `<tr>
+                                        <td class="border p-2">${result.email}</td>
+                                        <td class="border p-2">${result.is_valid ? 'Yes' : 'No'}</td>
+                                        <td class="border p-2">${JSON.stringify(result.details)}</td>
+                                        <td class="border p-2">${JSON.stringify(result.company_info)}</td>
+                                    </tr>`;
+                                    $('#results-table tbody').append(row);
+                                    const progress = response.data.progress;
+                                    $('#progress-bar').css('width', progress + '%');
+                                    $('#progress-text').text(`Processing: ${Math.round(progress)}%`);
+                                    processEmails(emails, index + 1);
+                                } else {
+                                    alert('Error: ' + response.data);
+                                }
+                            },
+                            error: function() {
+                                alert('An error occurred while processing.');
+                            }
+                        });
+                    }
+
+                    // Download Results
+                    $('#download-btn').click(function() {
+                        const rows = $('#results-table tbody tr').map(function() {
+                            const cells = $(this).find('td');
+                            return [
+                                cells.eq(0).text(),
+                                cells.eq(1).text(),
+                                cells.eq(2).text(),
+                                cells.eq(3).text()
+                            ].join(',');
+                        }).get().join('\n');
+                        const csv = 'Email,Valid,Details,Company Info\n' + rows;
+                        const blob = new Blob([csv], { type: 'text/csv' });
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement('a');
+                        a.href = url;
+                        a.download = 'email_validation_results.csv';
+                        a.click();
+                        URL.revokeObjectURL(url);
+                    });
+
+                    // Load Recent Projects
+                    function loadProjects() {
+                        $.ajax({
+                            url: '<?php echo defined('ABSPATH') ? admin_url('admin-ajax.php') : $_SERVER['PHP_SELF']; ?>',
+                            method: 'POST',
+                            data: {
+                                action: 'evak_get_projects',
+                                nonce: '<?php echo wp_create_nonce('evak_nonce'); ?>'
+                            },
+                            success: function(response) {
+                                if (response.success) {
+                                    $('#projects-list').empty();
+                                    $.each(response.data, function(id, project) {
+                                        const type = project.type === 'web_search' ? 'Search' : 'Validation';
+                                        const li = `<li><a href="#" class="project-link" data-id="${id}">[${type}] ${project.timestamp}</a></li>`;
+                                        $('#projects-list').append(li);
+                                    });
+                                }
+                            }
+                        });
+                    }
+
+                    // View Project
+                    $(document).on('click', '.project-link', function(e) {
+                        e.preventDefault();
+                        const projectId = $(this).data('id');
+                        $.ajax({
+                            url: '<?php echo defined('ABSPATH') ? admin_url('admin-ajax.php') : $_SERVER['PHP_SELF']; ?>',
+                            method: 'POST',
+                            data: {
+                                action: 'evak_get_projects',
+                                nonce: '<?php echo wp_create_nonce('evak_nonce'); ?>'
+                            },
+                            success: function(response) {
+                                if (response.success && response.data[projectId]) {
+                                    const project = response.data[projectId];
+                                    if (project.type === 'web_search') {
+                                        $('#search-results-table tbody').empty();
+                                        $.each(project.results, function(i, result) {
+                                            const emails = result.emails ? result.emails.join(', ') : 'None';
+                                            const row = `<tr>
+                                                <td class="border p-2">${result.title}</td>
+                                                <td class="border p-2"><a href="${result.url}" target="_blank">${result.url}</a></td>
+                                                <td class="border p-2">${result.snippet}</td>
+                                                <td class="border p-2">${emails}</td>
+                                                <td class="border p-2"><button class="validate-emails-btn bg-blue-500 text-white px-2 py-1 rounded" data-emails="${emails}">Validate Emails</button></td>
+                                            </tr>`;
+                                            $('#search-results-table tbody').append(row);
+                                        });
+                                        $('#search-results-container').removeClass('hidden');
+                                        $('#results-container').addClass('hidden');
+                                    } else {
+                                        $('#results-table tbody').empty();
+                                        $.each(project.results, function(i, result) {
+                                            const row = `<tr>
+                                                <td class="border p-2">${result.email}</td>
+                                                <td class="border p-2">${result.is_valid ? 'Yes' : 'No'}</td>
+                                                <td class="border p-2">${JSON.stringify(result.details)}</td>
+                                                <td class="border p-2">${JSON.stringify(result.company_info)}</td>
+                                            </tr>`;
+                                            $('#results-table tbody').append(row);
+                                        });
+                                        $('#results-container').removeClass('hidden');
+                                        $('#search-results-container').addClass('hidden');
+                                    }
+                                    $('#progress-container').addClass('hidden');
+                                }
+                            }
+                        });
+                    });
+
+                    loadProjects();
+                });
+            </script>
+        </body>
+        </html>
+        <?php
+        return ob_get_clean();
+    });
+} else {
+    ?>
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>Email Validator by AG KOODANGA</title>
+        <link href="https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css" rel="stylesheet">
+        <script src="https://code.jquery.com/jquery-3.6.0.min.js"></script>
+    </head>
+    <body>
+        <div class="container mx-auto p-4">
+            <h1 class="text-3xl font-bold text-center mb-6">Email Validator Project by AG KOODANGA</h1>
+            <div class="bg-white p-6 rounded-lg shadow-lg">
+                <!-- API Key Input -->
+                <div class="mb-6">
+                    <label class="block text-lg font-semibold mb-2">RapidAPI Key</label>
+                    <input type="text" id="api-key-input" class="w-full p-2 border rounded" placeholder="Enter your RapidAPI key" value="<?php echo isset($_SESSION['evak_rapidapi_key']) ? esc_attr($_SESSION['evak_rapidapi_key']) : 'b094b8453amsh88cf5e2cb615722p121878jsnc7f8af04d204'; ?>">
+                    <button id="save-api-key-btn" class="mt-2 bg-blue-500 text-white px-4 py-2 rounded hover:bg-blue-600">Save API Key</button>
+                </div>
+                <!-- Web Search -->
+                <div class="mb-6 relative">
+                    <label class="block text-lg font-semibold mb-2">Search for Jobs or Companies</label>
+                    <input type="text" id="search-input" class="w-full p-2 border rounded" placeholder="e.g., 'web scraping job postings for this week' or 'latest Y Combinator companies'" />
+                    <div id="autocomplete-suggestions" class="absolute w-full bg-white border rounded shadow-lg hidden z-10"></div>
+                    <button id="search-btn" class="mt-2 bg-blue-500 text-white px-4 py-2 rounded hover:bg-blue-600">Search</button>
+                </div>
+                <!-- Search Results -->
+                <div id="search-results-container" class="mt-4 hidden">
+                    <h2 class="text-xl font-semibold mb-2">Search Results</h2>
+                    <table id="search-results-table" class="w-full border-collapse">
+                        <thead>
+                            <tr class="bg-gray-100">
+                                <th class="border p-2">Title</th>
+                                <th class="border p-2">URL</th>
+                                <th class="border p-2">Snippet</th>
+                                <th class="border p-2">Emails</th>
+                                <th class="border p-2">Action</th>
+                            </tr>
+                        </thead>
+                        <tbody></tbody>
+                    </table>
+                </div>
+                <!-- Clipboard Paste -->
+                <div class="mb-4">
+                    <label class="block text-lg font-semibold mb-2">Paste Emails</label>
+                    <textarea id="email-input" class="w-full p-2 border rounded" rows="5" placeholder="Paste emails (one per line)"></textarea>
+                    <button id="paste-btn" class="mt-2 bg-blue-500 text-white px-4 py-2 rounded hover:bg-blue-600">Paste from Clipboard</button>
+                </div>
+                <!-- File Upload -->
+                <div class="mb-4">
+                    <label class="block text-lg font-semibold mb-2">Upload Email File (CSV/TXT)</label>
+                    <input type="file" id="file-input" accept=".csv,.txt" class="w-full p-2 border rounded">
+                </div>
+                <!-- Continue Button -->
+                <button id="continue-btn" class="bg-green-500 text-white px-4 py-2 rounded hover:bg-blue-600">Continue</button>
+                <!-- Progress Bar -->
+                <div id="progress-container" class="mt-4 hidden">
+                    <div class="w-full bg-gray-200 rounded">
+                        <div id="progress-bar" class="bg-blue-500 h-4 rounded" style="width: 0%"></div>
+                    </div>
+                    <p id="progress-text" class="text-center mt-2">Processing: 0%</p>
+                </div>
+                <!-- Email Validation Results -->
+                <div id="results-container" class="mt-4 hidden">
+                    <h2 class="text-xl font-semibold mb-2">Validation Results</h2>
+                    <table id="results-table" class="w-full border-collapse">
+                        <thead>
+                            <tr class="bg-gray-100">
+                                <th class="border p-2">Email</th>
+                                <th class="border p-2">Valid</th>
+                                <th class="border p-2">Details</th>
+                                <th class="border p-2">Company Info</th>
+                            </tr>
+                        </thead>
+                        <tbody></tbody>
+                    </table>
+                    <button id="download-btn" class="mt-4 bg-purple-500 text-white px-4 py-2 rounded hover:bg-purple-600">Download Results (CSV)</button>
+                </div>
+                <!-- Recent Projects -->
+                <div id="projects-container" class="mt-6">
+                    <h2 class="text-xl font-semibold mb-2">Recent Projects</h2>
+                    <ul id="projects-list" class="list-disc pl-5"></ul>
+                </div>
+            </div>
+        </div>
+        <script>
+            jQuery(document).ready(function($) {
+                // Autocomplete suggestions
+                const suggestions = [
+                    'web scraping job postings for this week',
+                    'latest Y Combinator companies',
+                    'data entry job openings',
+                    'programming job postings',
+                    'copywriting job postings',
+                    'teacher job openings'
+                ];
+
+                $('#search-input').on('input', function() {
+                    const query = $(this).val().toLowerCase();
+                    const filtered = suggestions.filter(s => s.toLowerCase().includes(query));
+                    const suggestionsDiv = $('#autocomplete-suggestions');
+                    suggestionsDiv.empty().addClass('hidden');
+                    if (filtered.length > 0 && query) {
+                        filtered.forEach(s => {
+                            suggestionsDiv.append(`<div class="p-2 hover:bg-gray-100 cursor-pointer suggestion">${s}</div>`);
+                        });
+                        suggestionsDiv.removeClass('hidden');
+                    }
+                });
+
+                $(document).on('click', '.suggestion', function() {
+                    $('#search-input').val($(this).text());
+                    $('#autocomplete-suggestions').addClass('hidden');
+                });
+
+                // Save API Key
+                $('#save-api-key-btn').click(function() {
+                    const apiKey = $('#api-key-input').val().trim();
+                    if (!apiKey) {
+                        alert('Please enter an API key.');
+                        return;
+                    }
+                    $.ajax({
+                        url: '<?php echo defined('ABSPATH') ? admin_url('admin-ajax.php') : $_SERVER['PHP_SELF']; ?>',
+                        method: 'POST',
+                        data: {
+                            action: 'evak_save_api_key',
+                            nonce: '<?php echo wp_create_nonce('evak_nonce'); ?>',
+                            api_key: apiKey
+                        },
+                        success: function(response) {
+                            if (response.success) {
+                                alert('API key saved successfully.');
+                            } else {
+                                alert('Error saving API key.');
+                            }
+                        },
+                        error: function() {
+                            alert('An error occurred while saving the API key.');
+                        }
+                    });
+                });
+
+                // Search Button
+                $('#search-btn').click(function() {
+                    const query = $('#search-input').val().trim();
+                    if (!query) {
+                        alert('Please enter a search query.');
+                        return;
+                    }
+
+                    $('#search-results-container').removeClass('hidden');
+                    $('#search-results-table tbody').empty();
+                    $('#progress-container').removeClass('hidden');
+                    $('#progress-text').text('Searching...');
+                    $('#progress-bar').css('width', '10%');
+
+                    $.ajax({
+                        url: '<?php echo defined('ABSPATH') ? admin_url('admin-ajax.php') : $_SERVER['PHP_SELF']; ?>',
+                        method: 'POST',
+                        data: {
+                            action: 'evak_search_web',
+                            nonce: '<?php echo wp_create_nonce('evak_nonce'); ?>',
+                            query: query
+                        },
+                        success: function(response) {
+                            if (response.success) {
+                                $('#progress-bar').css('width', '100%');
+                                $('#progress-text').text('Search Complete');
+                                $.each(response.data.results, function(i, result) {
+                                    const emails = result.emails ? result.emails.join(', ') : 'None';
+                                    const row = `<tr>
+                                        <td class="border p-2">${result.title}</td>
+                                        <td class="border p-2"><a href="${result.url}" target="_blank">${result.url}</a></td>
+                                        <td class="border p-2">${result.snippet}</td>
+                                        <td class="border p-2">${emails}</td>
+                                        <td class="border p-2"><button class="validate-emails-btn bg-blue-500 text-white px-2 py-1 rounded" data-emails="${emails}">Validate Emails</button></td>
+                                    </tr>`;
+                                    $('#search-results-table tbody').append(row);
+                                });
+                                loadProjects();
+                            } else {
+                                alert('Error: ' + response.data);
+                            }
+                        },
+                        error: function() {
+                            alert('An error occurred while searching.');
+                        }
+                    });
+                });
+
+                // Paste from Clipboard
+                $('#paste-btn').click(function() {
+                    navigator.clipboard.readText().then(text => {
+                        $('#email-input').val(text);
+                    }).catch(err => {
+                        alert('Failed to read clipboard: ' + err);
+                    });
+                });
+
+                // File Upload Handling
+                $('#file-input').change(function(e) {
+                    const file = e.target.files[0];
+                    if (file) {
+                        const reader = new FileReader();
+                        reader.onload = function(e) {
+                            $('#email-input').val(e.target.result);
+                        };
+                        reader.readAsText(file);
+                    }
+                });
+
+                // Drag and Drop
+                const fileInput = $('#file-input')[0];
+                const dropZone = $('#file-input').parent();
+                dropZone.on('dragover', function(e) {
+                    e.preventDefault();
+                    dropZone.addClass('bg-gray-100');
+                });
+                dropZone.on('dragleave', function() {
+                    dropZone.removeClass('bg-gray-100');
+                });
+                dropZone.on('drop', function(e) {
+                    e.preventDefault();
+                    dropZone.removeClass('bg-gray-100');
+                    fileInput.files = e.originalEvent.dataTransfer.files;
+                    $(fileInput).trigger('change');
+                });
+
+                // Continue Button
+                $('#continue-btn').click(function() {
+                    const emails = $('#email-input').val().split('\n').map(email => email.trim()).filter(email => email);
+                    if (emails.length === 0) {
+                        alert('Please provide at least one email.');
+                        return;
+                    }
+
+                    $('#progress-container').removeClass('hidden');
+                    $('#results-container').addClass('hidden');
+                    $('#results-table tbody').empty();
+                    processEmails(emails, 0);
+                });
+
+                // Validate Emails from Search Results
+                $(document).on('click', '.validate-emails-btn', function() {
+                    const emails = $(this).data('emails').split(', ').filter(email => email);
+                    if (emails.length === 0) {
+                        alert('No emails to validate.');
+                        return;
+                    }
+                    $('#email-input').val(emails.join('\n'));
+                    $('#continue-btn').trigger('click');
+                });
+
+                function processEmails(emails, index) {
+                    if (index >= emails.length) {
+                        $('#progress-text').text('Processing: 100%');
+                        $('#progress-bar').css('width', '100%');
+                        $('#results-container').removeClass('hidden');
+                        return;
+                    }
+
+                    $.ajax({
+                        url: '<?php echo defined('ABSPATH') ? admin_url('admin-ajax.php') : $_SERVER['PHP_SELF']; ?>',
+                        method: 'POST',
+                        data: {
+                            action: 'evak_validate_emails',
+                            nonce: '<?php echo wp_create_nonce('evak_nonce'); ?>',
+                            emails: [emails[index]]
+                        },
+                        success: function(response) {
+                            if (response.success) {
+                                const result = response.data.results[0];
+                                const row = `<tr>
+                                    <td class="border p-2">${result.email}</td>
+                                    <td class="border p-2">${result.is_valid ? 'Yes' : 'No'}</td>
+                                    <td class="border p-2">${JSON.stringify(result.details)}</td>
+                                    <td class="border p-2">${JSON.stringify(result.company_info)}</td>
+                                </tr>`;
+                                $('#results-table tbody').append(row);
+                                const progress = response.data.progress;
+                                $('#progress-bar').css('width', progress + '%');
+                                $('#progress-text').text(`Processing: ${Math.round(progress)}%`);
+                                processEmails(emails, index + 1);
+                            } else {
+                                alert('Error: ' + response.data);
+                            }
+                        },
+                        error: function() {
+                            alert('An error occurred while processing.');
+                        }
+                    });
+                }
+
+                // Download Results
+                $('#download-btn').click(function() {
+                    const rows = $('#results-table tbody tr').map(function() {
+                        const cells = $(this).find('td');
+                        return [
+                            cells.eq(0).text(),
+                            cells.eq(1).text(),
+                            cells.eq(2).text(),
+                            cells.eq(3).text()
+                        ].join(',');
+                    }).get().join('\n');
+                    const csv = 'Email,Valid,Details,Company Info\n' + rows;
+                    const blob = new Blob([csv], { type: 'text/csv' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = 'email_validation_results.csv';
+                    a.click();
+                    URL.revokeObjectURL(url);
+                });
+
+                // Load Recent Projects
+                function loadProjects() {
+                    $.ajax({
+                        url: '<?php echo defined('ABPATH') ? admin_url('admin-ajax.php') : $_SERVER['PHP_SELF']; ?>',
+                        method: 'POST',
+                        data: {
+                            action: 'evak_get_projects',
+                            nonce: '<?php echo wp_create_nonce('evak_nonce'); ?>'
+                        },
+                        success: function(response) {
+                            if (response.success) {
+                                $('#projects-list').empty();
+                                $.each(response.data, function(id, project) {
+                                    const type = project.type === 'web_search' ? 'Search' : 'Validation';
+                                    const li = `<li><a href="#" class="project-link" data-id="${id}">[${type}] ${project.timestamp}</a></li>`;
+                                    $('#projects-list').append(li);
+                                });
+                            }
+                        }
+                    });
+                }
+
+                // View Project
+                $(document).on('click', '.project-link', function(e) {
+                    e.preventDefault();
+                    const projectId = $(this).data('id');
+                    $.ajax({
+                        url: '<?php echo defined('ABPATH') ? admin_url('admin-ajax.php') : $_SERVER['PHP_SELF']; ?>',
+                        method: 'POST',
+                        data: {
+                            action: 'evak_get_projects',
+                            nonce: '<?php echo wp_create_nonce('evak_nonce'); ?>'
+                        },
+                        success: function(response) {
+                            if (response.success && response.data[projectId]) {
+                                const project = response.data[projectId];
+                                if (project.type === 'web_search') {
+                                    $('#search-results-table tbody').empty();
+                                    $.each(project.results, function(i, result) {
+                                        const emails = result.emails ? result.emails.join(', ') : 'None';
+                                        const row = `<tr>
+                                            <td class="border p-2">${result.title}</td>
+                                            <td class="border p-2"><a href="${result.url}" target="_blank">${result.url}</a></td>
+                                            <td class="border p-2">${result.snippet}</td>
+                                            <td class="border p-2">${emails}</td>
+                                            <td class="border p-2"><button class="validate-emails-btn bg-blue-500 text-white px-2 py-1 rounded" data-emails="${emails}">Validate Emails</button></td>
+                                        </tr>`;
+                                        $('#search-results-table tbody').append(row);
+                                    });
+                                    $('#search-results-container').removeClass('hidden');
+                                    $('#results-container').addClass('hidden');
+                                } else {
+                                    $('#results-table tbody').empty();
+                                    $.each(project.results, function(i, result) {
+                                        const row = `<tr>
+                                            <td class="border p-2">${result.email}</td>
+                                            <td class="border p-2">${result.is_valid ? 'Yes' : 'No'}</td>
+                                            <td class="border p-2">${JSON.stringify(result.details)}</td>
+                                            <td class="border p-2">${JSON.stringify(result.company_info)}</td>
+                                        </tr>`;
+                                        $('#results-table tbody').append(row);
+                                    });
+                                    $('#results-container').removeClass('hidden');
+                                    $('#search-results-container').addClass('hidden');
+                                }
+                                $('#progress-container').addClass('hidden');
+                            }
+                        }
+                    });
+                });
+
+                loadProjects();
+            });
+        </script>
+    </body>
+    </html>
+    <?php
+    exit;
+}
+?>
